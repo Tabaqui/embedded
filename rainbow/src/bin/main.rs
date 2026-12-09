@@ -1,0 +1,160 @@
+#![no_std]
+#![no_main]
+#![deny(
+    clippy::mem_forget,
+    reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
+    holding buffers for the duration of a data transfer."
+)]
+#![deny(clippy::large_stack_frames)]
+
+use defmt::error;
+use defmt::info;
+use embassy_executor::Spawner;
+use embassy_net::Runner;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Timer};
+use esp_backtrace as _;
+use esp_hal::clock::CpuClock;
+use esp_hal::timer::timg::TimerGroup;
+use esp_println as _;
+use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
+use rainbow::mqtt;
+use rainbow::turn_off;
+use rainbow::turn_on;
+use rust_mqtt::buffer::AllocBuffer;
+use static_cell::StaticCell;
+extern crate alloc;
+
+// This creates a default app-descriptor required by the esp-idf bootloader.
+// For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
+esp_bootloader_esp_idf::esp_app_desc!();
+
+const SSID: &str = env!("SSID");
+const PASSWORD: &str = env!("PASSWORD");
+
+static C: StaticCell<AllocBuffer> = StaticCell::new();
+
+// When you are okay with using a nightly compiler it's better to use https://docs.rs/static_cell/2.1.0/static_cell/macro.make_static.html
+macro_rules! mk_static {
+    ($t:ty,$val:expr) => {{
+        static STATIC_CELL: static_cell::StaticCell<$t> = static_cell::StaticCell::new();
+        #[deny(unused_attributes)]
+        let x = STATIC_CELL.uninit().write($val);
+        x
+    }};
+}
+
+#[allow(
+    clippy::large_stack_frames,
+    reason = "it's not unusual to allocate larger buffers etc. in main"
+)]
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    // generator version: 2.0.0
+    // generator parameters: -o esp32c3 -o unstable-hal -o embassy -o alloc -o wifi -o defmt -o esp-backtrace
+
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
+
+    let led_pin = peripherals.GPIO8;
+    // let freq = esp_hal::time::Rate::from_mhz(80);
+    let led_rmt = peripherals.RMT;
+
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 66320);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+
+    info!("Embassy initialized!");
+
+    // shuold be a task --TODO
+
+    let station_config = esp_radio::wifi::Config::Station(
+        esp_radio::wifi::sta::StationConfig::default()
+            .with_ssid(SSID.try_into().unwrap())
+            .with_authentication(esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal(
+                PASSWORD.try_into().unwrap(),
+            )),
+    );
+
+    let mut _wifi_controller = esp_radio::wifi::WifiController::new(
+        peripherals.WIFI,
+        ControllerConfig::default().with_initial_config(station_config),
+    )
+    .expect("Failed to initialize Wi-Fi controller");
+
+    let wifi_interface = esp_radio::wifi::Interface::station();
+
+    let dhcp_config = embassy_net::Config::dhcpv4(Default::default());
+    let rng = esp_hal::rng::Rng::new();
+    let seed = (rng.random() as u64) << 32 | rng.random() as u64;
+
+    let (stack, runner) = embassy_net::new(
+        wifi_interface,
+        dhcp_config,
+        mk_static!(
+            embassy_net::StackResources<3>,
+            embassy_net::StackResources::<3>::new()
+        ),
+        seed,
+    );
+
+    info!("Scan");
+    let scan_config = esp_radio::wifi::scan::ScanConfig::default().with_max(10);
+    let result = _wifi_controller.scan_async(&scan_config).await.unwrap();
+    for ap in result {
+        info!("{:?}", ap);
+    }
+    // TODO: Spawn some tasks
+    // let _ = spawner;
+
+    spawner.spawn(connection(_wifi_controller).unwrap());
+    spawner.spawn(net_task(runner).unwrap());
+    info!("Waiting for config is up");
+    stack.wait_config_up().await;
+    if let Some(config) = stack.config_v4() {
+        info!("Got IP: {}", config.address);
+    }
+    let c = C.init(AllocBuffer);
+    spawner.spawn(rainbow::init(led_pin, led_rmt).unwrap());
+    Timer::after_secs(1).await;
+    turn_off().await;
+    Timer::after_secs(1).await;
+    turn_on().await;
+    Timer::after_secs(1).await;
+    spawner.spawn(rainbow::mqtt::mqtt_task(stack, c).unwrap());
+    loop {
+        Timer::after_millis(10).await;
+        // info!("Hit!");
+    }
+}
+
+#[embassy_executor::task]
+async fn connection(mut controller: WifiController<'static>) {
+    info!("start connection task");
+
+    loop {
+        info!("About to connect...");
+
+        match controller.connect_async().await {
+            Ok(info) => {
+                info!("Wifi connected to {:?}", info);
+
+                // wait until we're no longer connected
+                let info = controller.wait_for_disconnect_async().await.ok();
+                info!("Disconnected: {:?}", info);
+            }
+            Err(e) => {
+                error!("Failed to connect to wifi: {:?}", e);
+            }
+        }
+
+        Timer::after(Duration::from_millis(5000)).await
+    }
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, Interface>) {
+    runner.run().await
+}

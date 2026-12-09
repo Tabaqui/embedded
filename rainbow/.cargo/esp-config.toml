@@ -1,0 +1,5 @@
+# Keep user/runtime configuration values in this file.
+[env]
+DEFMT_LOG = "info"
+SSID = "OpenWrt"
+PASSWORD = "12345677"
