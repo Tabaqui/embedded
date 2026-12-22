@@ -20,8 +20,8 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use rainbow::mqtt;
-use rainbow::turn_off;
-use rainbow::turn_on;
+// use rainbow::turn_off;
+// use rainbow::turn_on;
 use rust_mqtt::buffer::AllocBuffer;
 use static_cell::StaticCell;
 extern crate alloc;
@@ -33,7 +33,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 const SSID: &str = env!("SSID");
 const PASSWORD: &str = env!("PASSWORD");
 
-static C: StaticCell<AllocBuffer> = StaticCell::new();
+static A_B: StaticCell<AllocBuffer> = StaticCell::new();
+static RX: StaticCell<[u8; 4096]> = StaticCell::new();
+static TX: StaticCell<[u8; 4096]> = StaticCell::new();
 
 // When you are okay with using a nightly compiler it's better to use https://docs.rs/static_cell/2.1.0/static_cell/macro.make_static.html
 macro_rules! mk_static {
@@ -116,14 +118,16 @@ async fn main(spawner: Spawner) -> ! {
     if let Some(config) = stack.config_v4() {
         info!("Got IP: {}", config.address);
     }
-    let c = C.init(AllocBuffer);
+    let a_b = A_B.init(AllocBuffer);
+    let rx_b = RX.init([0u8; 4096]);
+    let tx_b = TX.init([0u8; 4096]);
     spawner.spawn(rainbow::init(led_pin, led_rmt).unwrap());
     Timer::after_secs(1).await;
-    turn_off().await;
+    // turn_off().await;
     Timer::after_secs(1).await;
-    turn_on().await;
+    // turn_on().await;
     Timer::after_secs(1).await;
-    spawner.spawn(rainbow::mqtt::mqtt_task(stack, c).unwrap());
+    spawner.spawn(rainbow::mqtt::mqtt_task(stack, a_b, rx_b, tx_b).unwrap());
     loop {
         Timer::after_millis(10).await;
         // info!("Hit!");

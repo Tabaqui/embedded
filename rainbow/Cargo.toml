@@ -69,9 +69,11 @@ smart-leds = "0.4.0"
 smart-leds-trait = "0.3.2"
 embassy-sync = "0.8.0"
 # rust-mqtt = { version = "0.6.0", features = ["bump"] }
-rust-mqtt = { version = "0.6.0" }
+rust-mqtt = { version = "0.6.0", features = ["defmt"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde-json-core = "0.7"
+heapless = "0.9.4"
+embassy-futures = "0.1.2"
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

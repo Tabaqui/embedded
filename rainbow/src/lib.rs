@@ -1,6 +1,12 @@
 #![no_std]
-use defmt::info;
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
+use core::str::FromStr;
+
+use defmt::{error, info};
+use embassy_futures::select::{self, select};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex,
+    channel::{Channel, Sender},
+};
 use embassy_time::Timer;
 use esp_hal::{
     Blocking,
@@ -11,14 +17,18 @@ use esp_hal_smartled::{
     RmtSmartLeds,
     color_order::{self},
 };
+use heapless::String;
+use rust_mqtt::Bytes;
+use serde::Deserialize;
 use smart_leds::{
-    RGB8, SmartLedsWrite,
+    RGB8, SmartLedsWrite, brightness, gamma,
     hsv::{Hsv, hsv2rgb},
 };
 
+use crate::mqtt::{OtLedCmd, ot_led_as_json};
 pub mod mqtt;
 
-static LEDS_COMMANDS: Channel<CriticalSectionRawMutex, u32, 3> = Channel::new();
+static TO_LEDS_COMMANDS: Channel<CriticalSectionRawMutex, ToLedCmd, 10> = Channel::new();
 
 const COUNT: usize = 50;
 const FREQ: Rate = Rate::from_mhz(80);
@@ -32,8 +42,8 @@ const OFF_COLOR: Hsv = Hsv {
 
 const ON_COLOR: Hsv = Hsv {
     hue: 0,
-    sat: 100,
-    val: 100,
+    sat: 255,
+    val: 255,
 };
 
 #[embassy_executor::task]
@@ -100,52 +110,60 @@ pub async fn init(led_pin: GPIO8<'static>, p_rmt: RMT<'static>) {
 
         // info!("await");
     }
-    info!("Init done");
+
+    let calibrate_channel: Channel<CriticalSectionRawMutex, usize, 10> = Channel::new();
+    info!("Init LED strip is done");
     loop {
-        let cmd = LEDS_COMMANDS.receive().await;
+        let cmd = TO_LEDS_COMMANDS.receive().await;
         info!("cmd received {}", cmd);
-        info!("color {} {} {}", color.sat, color.val, color.hue);
-        match cmd {
-            0 => {
-                let mut data = [smart_leds::hsv::hsv2rgb(color); COUNT];
-
-                loop {
-                    color_leds(OFF_COLOR, &mut data, &mut rmt_leds).await;
-                    if !LEDS_COMMANDS.is_empty() {
+        // info!("is empty {:?}", TO_LEDS_COMMANDS.is_empty());
+        // info!("color {} {} {}", color.sat, color.val, color.hue);
+        match cmd.value.as_str() {
+            "Calibrate" => {
+                fire_only_one::<50, 100>(0, &mut rmt_leds, &calibrate_channel.sender()).await;
+            }
+            "Next" => match calibrate_channel.try_receive() {
+                Ok(current_num) => {
+                    let next_num = current_num + 1;
+                    if next_num == COUNT {
+                        let cmd = OtLedCmd {
+                            value: String::from_str("calibrate").unwrap(),
+                            num: 100, //  !! suppose to be end or something
+                        };
+                        ot_led_as_json(cmd).await;
                         break;
                     }
-                }
-            }
-            1 => {
-                let mut data = [smart_leds::hsv::hsv2rgb(color); COUNT];
 
-                loop {
-                    color_leds(ON_COLOR, &mut data, &mut rmt_leds).await;
-                    if !LEDS_COMMANDS.is_empty() {
-                        break;
-                    }
+                    fire_only_one::<50, 100>(next_num, &mut rmt_leds, &calibrate_channel.sender())
+                        .await;
                 }
-            }
-            _ => {}
+                Err(e) => {
+                    error!("Next. Receive error. {:?}", e)
+                }
+            },
+            _ => error!("Fail to receive"),
         }
-        // val colorg
     }
-    // for inspiration have a look at the examples at https://github.com/esp-rs/esp-hal/tree/esp-hal-v1.2.2/examples
 }
 
-pub async fn turn_off() {
-    // LEDS_COMMANDS.init
-    LEDS_COMMANDS.send(0).await;
+pub async fn to_led_as_cmd<'a>(cmd_message: Bytes<'a>) {
+    let (cmd, _) = serde_json_core::from_slice::<ToLedCmd>(&cmd_message).unwrap();
+    TO_LEDS_COMMANDS.send(cmd).await;
 }
 
-pub async fn turn_on() {
-    LEDS_COMMANDS.send(1).await;
+#[derive(Debug, Deserialize)]
+struct ToLedCmd {
+    value: String<32>,
 }
 
-async fn color_leds(
-    color: Hsv,
-    // count: usize,
-    leds_data: &mut [LedColor; COUNT],
+impl defmt::Format for ToLedCmd {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "to led {}", self.value);
+    }
+}
+
+async fn fire_only_one<const BR: u8, const ST: u64>(
+    the_one: usize,
     rmt_leds: &mut RmtSmartLeds<
         'static,
         { esp_hal_smartled::buffer_size::<LedColor>(COUNT) },
@@ -153,18 +171,45 @@ async fn color_leds(
         LedColor,
         color_order::Grb,
     >,
+    calibrate_sender: &Sender<'_, CriticalSectionRawMutex, usize, 10>,
 ) {
-    (0..COUNT).into_iter().for_each(|l| {
-        leds_data[l] = hsv2rgb(color);
-    });
+    let mut data = [hsv2rgb(OFF_COLOR); COUNT];
+    // let mut data_rgb = ;
+
+    data[the_one] = hsv2rgb(ON_COLOR);
+
     rmt_leds
-        .write(smart_leds::brightness(
-            smart_leds::gamma(leds_data.iter().cloned()),
-            10,
-        ))
+        .write(brightness(gamma(data.iter().cloned()), BR))
         .unwrap();
-    Timer::after_millis(10).await;
-    // // if !LEDS_COMMANDS.is_empty() {
-    //     break;
-    // }
+    if let Err(e) = calibrate_sender.try_send(the_one) {
+        error!("Next. Send error, {:?}", e);
+    }
+    Timer::after_millis(5).await;
+
+    let res = select(Timer::after_millis(ST), async {
+        loop {
+            rmt_leds
+                .write(brightness(gamma(data.iter().cloned()), BR))
+                .unwrap();
+            Timer::after_millis(5).await;
+            if !TO_LEDS_COMMANDS.is_empty() {
+                break;
+            }
+        }
+    })
+    .await;
+
+    match res {
+        select::Either::First(()) => {
+            // info!("send messge back to mqtt!, {:?}", next_num);
+            let cmd = OtLedCmd {
+                value: heapless::String::from_str("Fired").unwrap(),
+                num: the_one,
+            };
+            ot_led_as_json(cmd).await;
+        }
+        select::Either::Second(()) => {
+            error!("Can't happen");
+        }
+    }
 }
