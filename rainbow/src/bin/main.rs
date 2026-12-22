@@ -11,21 +11,21 @@ use defmt::error;
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_net::Runner;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
-use rainbow::mqtt;
-// use rainbow::turn_off;
-// use rainbow::turn_on;
 use rust_mqtt::buffer::AllocBuffer;
 use static_cell::StaticCell;
 extern crate alloc;
 
+use esp_hal::{
+    dma_rx_buffer, dma_tx_buffer,
+    spi::{Mode, master::Config as SpiConfig},
+    time::Rate,
+};
 // This creates a default app-descriptor required by the esp-idf bootloader.
 // For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -60,8 +60,6 @@ async fn main(spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(config);
 
     let led_pin = peripherals.GPIO8;
-    // let freq = esp_hal::time::Rate::from_mhz(80);
-    let led_rmt = peripherals.RMT;
 
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 66320);
 
@@ -70,7 +68,20 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("Embassy initialized!");
 
-    // shuold be a task --TODO
+    let dma_rx_buf = dma_rx_buffer!(4).unwrap();
+    let dma_tx_buf = dma_tx_buffer!(1024).unwrap();
+
+    let spi = esp_hal::spi::master::Spi::new(
+        peripherals.SPI2,
+        SpiConfig::default()
+            .with_frequency(Rate::from_mhz(3))
+            .with_mode(Mode::_0),
+    )
+    .unwrap()
+    .with_mosi(led_pin)
+    .with_dma(peripherals.DMA_CH0)
+    .with_buffers(dma_rx_buf, dma_tx_buf)
+    .into_async(); // <-- переводим SpiDmaBus в async-режим
 
     let station_config = esp_radio::wifi::Config::Station(
         esp_radio::wifi::sta::StationConfig::default()
@@ -121,7 +132,7 @@ async fn main(spawner: Spawner) -> ! {
     let a_b = A_B.init(AllocBuffer);
     let rx_b = RX.init([0u8; 4096]);
     let tx_b = TX.init([0u8; 4096]);
-    spawner.spawn(rainbow::init(led_pin, led_rmt).unwrap());
+    spawner.spawn(rainbow::init(spi).unwrap());
     Timer::after_secs(1).await;
     // turn_off().await;
     Timer::after_secs(1).await;

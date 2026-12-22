@@ -8,22 +8,15 @@ use embassy_sync::{
     channel::{Channel, Sender},
 };
 use embassy_time::Timer;
-use esp_hal::{
-    Blocking,
-    peripherals::{GPIO8, RMT},
-    time::Rate,
-};
-use esp_hal_smartled::{
-    RmtSmartLeds,
-    color_order::{self},
-};
+use esp_hal::{Async, spi::master::SpiDma};
 use heapless::String;
 use rust_mqtt::Bytes;
 use serde::Deserialize;
 use smart_leds::{
-    RGB8, SmartLedsWrite, brightness, gamma,
+    SmartLedsWriteAsync, brightness, gamma,
     hsv::{Hsv, hsv2rgb},
 };
+use ws2812_async::{Grb, Ws2812};
 
 use crate::mqtt::{OtLedCmd, ot_led_as_json};
 pub mod mqtt;
@@ -31,9 +24,8 @@ pub mod mqtt;
 static TO_LEDS_COMMANDS: Channel<CriticalSectionRawMutex, ToLedCmd, 10> = Channel::new();
 
 const COUNT: usize = 50;
-const FREQ: Rate = Rate::from_mhz(80);
-type LedColor = RGB8;
 
+const BUF_SIZE: usize = COUNT * 12 + 140;
 const OFF_COLOR: Hsv = Hsv {
     hue: 0,
     sat: 0,
@@ -47,25 +39,8 @@ const ON_COLOR: Hsv = Hsv {
 };
 
 #[embassy_executor::task]
-pub async fn init(led_pin: GPIO8<'static>, p_rmt: RMT<'static>) {
-    let mut rmt_leds = {
-        let rmt = esp_hal::rmt::Rmt::new(p_rmt, FREQ).expect("Failed to initialize RMT0");
-        // Configure color order and timing implementation as needed.
-        esp_hal_smartled::RmtSmartLeds::<
-            { esp_hal_smartled::buffer_size::<LedColor>(COUNT) },
-            _,
-            LedColor,
-            esp_hal_smartled::color_order::Grb,
-        >::new_with_memsize(
-            esp_hal_smartled::WS2812_TIMING.with_reset_us(50), // custom reset time
-            rmt.channel0,
-            led_pin,
-            2,
-            FREQ,
-        )
-        .unwrap()
-    };
-
+pub async fn init(spi_dma: SpiDma<'static, Async>) {
+    let mut ws = Ws2812::<_, Grb, BUF_SIZE>::new(spi_dma);
     let mut color = smart_leds::hsv::Hsv {
         hue: 0,
         sat: 0,
@@ -95,20 +70,18 @@ pub async fn init(led_pin: GPIO8<'static>, p_rmt: RMT<'static>) {
         // documentation for details) and then limit the brightness to 10 out of 255 so
         // that the output it's not too bright.
 
-        rmt_leds
-            .write(smart_leds::brightness(
-                smart_leds::gamma(data.iter().cloned()),
-                200,
-            ))
-            .unwrap();
+        ws.write(smart_leds::brightness(
+            smart_leds::gamma(data.iter().cloned()),
+            200,
+        ))
+        .await
+        .unwrap();
         Timer::after_millis(5).await;
 
         if i == 100 {
             break;
         }
         i += 1;
-
-        // info!("await");
     }
 
     let calibrate_channel: Channel<CriticalSectionRawMutex, usize, 10> = Channel::new();
@@ -120,7 +93,7 @@ pub async fn init(led_pin: GPIO8<'static>, p_rmt: RMT<'static>) {
         // info!("color {} {} {}", color.sat, color.val, color.hue);
         match cmd.value.as_str() {
             "Calibrate" => {
-                fire_only_one::<50, 100>(0, &mut rmt_leds, &calibrate_channel.sender()).await;
+                fire_only_one::<50, 100>(0, &mut ws, &calibrate_channel.sender()).await;
             }
             "Next" => match calibrate_channel.try_receive() {
                 Ok(current_num) => {
@@ -134,8 +107,7 @@ pub async fn init(led_pin: GPIO8<'static>, p_rmt: RMT<'static>) {
                         break;
                     }
 
-                    fire_only_one::<50, 100>(next_num, &mut rmt_leds, &calibrate_channel.sender())
-                        .await;
+                    fire_only_one::<20, 100>(next_num, &mut ws, &calibrate_channel.sender()).await;
                 }
                 Err(e) => {
                     error!("Next. Receive error. {:?}", e)
@@ -164,22 +136,15 @@ impl defmt::Format for ToLedCmd {
 
 async fn fire_only_one<const BR: u8, const ST: u64>(
     the_one: usize,
-    rmt_leds: &mut RmtSmartLeds<
-        'static,
-        { esp_hal_smartled::buffer_size::<LedColor>(COUNT) },
-        Blocking,
-        LedColor,
-        color_order::Grb,
-    >,
+    ws: &mut Ws2812<SpiDma<'_, Async>, Grb, BUF_SIZE>,
     calibrate_sender: &Sender<'_, CriticalSectionRawMutex, usize, 10>,
 ) {
     let mut data = [hsv2rgb(OFF_COLOR); COUNT];
-    // let mut data_rgb = ;
 
     data[the_one] = hsv2rgb(ON_COLOR);
 
-    rmt_leds
-        .write(brightness(gamma(data.iter().cloned()), BR))
+    ws.write(brightness(gamma(data.iter().cloned()), BR))
+        .await
         .unwrap();
     if let Err(e) = calibrate_sender.try_send(the_one) {
         error!("Next. Send error, {:?}", e);
@@ -188,8 +153,8 @@ async fn fire_only_one<const BR: u8, const ST: u64>(
 
     let res = select(Timer::after_millis(ST), async {
         loop {
-            rmt_leds
-                .write(brightness(gamma(data.iter().cloned()), BR))
+            ws.write(brightness(gamma(data.iter().cloned()), BR))
+                .await
                 .unwrap();
             Timer::after_millis(5).await;
             if !TO_LEDS_COMMANDS.is_empty() {
