@@ -55,7 +55,6 @@ macro_rules! mk_static {
 async fn main(spawner: Spawner) -> ! {
     // generator version: 2.0.0
     // generator parameters: -o esp32c3 -o unstable-hal -o embassy -o alloc -o wifi -o defmt -o esp-backtrace
-
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 

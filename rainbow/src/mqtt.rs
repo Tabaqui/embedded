@@ -1,10 +1,11 @@
 use crate::to_led_as_cmd;
 use core::{net::Ipv4Addr, num::NonZero};
-use defmt::{error, info};
-use embassy_futures::select::{self, select};
+use defmt::{error, info, warn};
+use embassy_futures::select::{self, select3};
 use embassy_net::{IpEndpoint, Stack, tcp::TcpSocket};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel};
-use heapless::String;
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
+};
 use rust_mqtt::{
     Bytes,
     buffer::AllocBuffer,
@@ -20,7 +21,8 @@ use rust_mqtt::{
 };
 use serde::Serialize;
 
-static OT_LEDS_COMMANDS: Channel<CriticalSectionRawMutex, OtLedCmd, 3> = Channel::new();
+static OT_LEDS_COMMANDS: Channel<CriticalSectionRawMutex, OtLedState, 3> = Channel::new();
+static CALIBRATED_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
 #[embassy_executor::task]
 pub async fn mqtt_task(
@@ -36,7 +38,7 @@ pub async fn mqtt_task(
     let addr = IpEndpoint::new(ip, 1883);
     let s_c = transport.connect(addr).await;
     match s_c {
-        Ok(c_o) => {
+        Ok(_) => {
             info!("Socket connected!")
         }
         Err(e) => {
@@ -83,7 +85,7 @@ pub async fn mqtt_task(
         .await
     {
         Ok(_) => info!("Sent Subscribe"),
-        Err(e) => {
+        Err(_) => {
             error!("Failed to subscribe:");
             return;
         }
@@ -96,21 +98,27 @@ pub async fn mqtt_task(
     .exactly_once();
 
     loop {
-        match select(OT_LEDS_COMMANDS.receive(), client.poll()).await {
-            select::Either::First(cmd) => {
-                let json_string = serde_json_core::to_string::<OtLedCmd, 128>(&cmd).unwrap();
+        match select3(
+            OT_LEDS_COMMANDS.receive(),
+            client.poll(),
+            CALIBRATED_SIGNAL.wait(),
+        )
+        .await
+        {
+            select::Either3::First(cmd) => {
+                let json_string = serde_json_core::to_string::<OtLedState, 64>(&cmd).unwrap();
                 info!("Json has been made");
                 match client
                     .publish(&pub_options, Bytes::from(json_string.as_bytes()))
                     .await
                 {
-                    Ok(cu) => {}
+                    Ok(_) => {}
                     Err(e) => {
                         error!("Failed to publish {}", e);
                     }
                 }
             }
-            select::Either::Second(event) => match event {
+            select::Either3::Second(event) => match event {
                 Ok(Event::Suback(Suback {
                     packet_identifier: _,
                     reason_string: _,
@@ -121,32 +129,39 @@ pub async fn mqtt_task(
                 }
                 Ok(Event::Publish(e)) => {
                     let cmd_message = e.message;
+                    info!("msg {:?}", cmd_message);
                     to_led_as_cmd(cmd_message).await;
+                }
+                Ok(Event::PublishAcknowledged(_)) => {
+                    warn!("Published")
                 }
                 Err(e) => {
                     error!("Failed to receive from mqtt, {}", e);
                 }
-                Ok(e) => {
+                Ok(_) => {
                     // error!("Expected other event: {:?}", e);
                     // return;
                 }
             },
+            select::Either3::Third(_) => {
+                warn!("Done trying");
+                break;
+            }
         }
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct OtLedCmd {
-    pub value: String<32>,
-    pub num: usize,
+#[derive(Debug, Serialize, defmt::Format)]
+#[serde(tag = "state")]
+pub enum OtLedState {
+    Fired(usize),
+    Calibrated, // pub value: String<32>,
 }
 
-impl defmt::Format for OtLedCmd {
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "ot led {}", self.value);
-    }
+pub async fn ot_led_as_json(cmd: OtLedState) {
+    OT_LEDS_COMMANDS.send(cmd).await
 }
 
-pub async fn ot_led_as_json(cmd: OtLedCmd) {
-    OT_LEDS_COMMANDS.send(cmd).await;
+pub async fn calibrated_signal() {
+    CALIBRATED_SIGNAL.signal(1);
 }
