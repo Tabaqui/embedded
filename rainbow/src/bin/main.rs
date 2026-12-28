@@ -17,6 +17,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
+// use rainbow::mqtt2::MqttClient;
 use rust_mqtt::buffer::AllocBuffer;
 use static_cell::StaticCell;
 extern crate alloc;
@@ -131,13 +132,15 @@ async fn main(spawner: Spawner) -> ! {
     let a_b = A_B.init(AllocBuffer);
     let rx_b = RX.init([0u8; 4096]);
     let tx_b = TX.init([0u8; 4096]);
-    spawner.spawn(rainbow::init(spi).unwrap());
-    Timer::after_secs(1).await;
-    // turn_off().await;
-    Timer::after_secs(1).await;
-    // turn_on().await;
-    Timer::after_secs(1).await;
-    spawner.spawn(rainbow::mqtt::mqtt_task(stack, a_b, rx_b, tx_b).unwrap());
+    spawner.spawn(rainbow::mqtt2::mqtt_task2(stack, rx_b, tx_b, a_b).unwrap());
+
+    // spawner.spawn(rainbow::init(spi).unwrap());
+    // Timer::after_secs(1).await;
+    // // turn_off().await;
+    // Timer::after_secs(1).await;
+    // // turn_on().await;
+    // Timer::after_secs(1).await;
+    // spawner.spawn(rainbow::mqtt::mqtt_task(stack, a_b, rx_b, tx_b).unwrap());
     loop {
         Timer::after_millis(10).await;
         // info!("Hit!");

@@ -1,0 +1,25 @@
+use embassy_net::{Stack, tcp::TcpSocket};
+use rust_mqtt::{
+    buffer::{AllocBuffer, BufferProvider},
+    client::Client,
+};
+
+#[derive(Debug)]
+struct MqttClient<'a> {
+    client: Client<'a, 'a, TcpSocket<'a>, AllocBuffer, 3, 3, 3, 3, 3, 3, 3>,
+}
+
+impl<'a> MqttClient<'a> {
+    fn new(buffer: &'a mut AllocBuffer) -> Self {
+        let c = Client::new(buffer);
+
+        Self { client: c }
+    }
+
+    async fn connect(
+        stack: Stack<'static>,
+        rx_buffer: &'static mut [u8; 4096],
+        tx_buffer: &'static mut [u8; 4096],
+    ) {
+    }
+}
