@@ -14,9 +14,10 @@ use smart_leds::{
 use ws2812_async::{Grb, Ws2812};
 
 use crate::mqtt::{OtLedState, calibrated_signal, ot_led_as_json};
+pub mod led;
+pub mod message_handler;
 pub mod mqtt;
 pub mod mqtt2;
-
 static TO_LEDS_COMMANDS: Channel<CriticalSectionRawMutex, ToLedCmd, 10> = Channel::new();
 
 const COUNT: usize = 50;

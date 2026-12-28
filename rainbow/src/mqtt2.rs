@@ -1,15 +1,16 @@
-use core::{alloc, net::Ipv4Addr, num::NonZero};
+use core::{net::Ipv4Addr, num::NonZero};
 
 use defmt::{Debug2Format, error, info};
 use embassy_net::{
     IpEndpoint, Stack,
     tcp::{ConnectError, TcpSocket},
 };
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, channel::Sender};
 use rust_mqtt::{
     Bytes,
-    buffer::{AllocBuffer, BufferProvider},
+    buffer::AllocBuffer,
     client::{
-        self, Client, MqttError,
+        Client, MqttError,
         event::Event,
         options::{
             ConnectOptions, PublicationOptions, RetainHandling, SubscriptionOptions, TopicReference,
@@ -18,6 +19,8 @@ use rust_mqtt::{
     config::SessionExpiryInterval,
     types::{MqttString, TopicFilter, TopicName, VarByteInt},
 };
+
+use crate::ToLedCmd;
 
 #[derive(Debug)]
 struct MqttClient<'a> {
@@ -102,14 +105,18 @@ impl<'a> MqttClient<'a> {
         Ok(())
     }
 
-    async fn poll<F>(&mut self, mut listener: F)
-    where
-        F: FnMut(Bytes<'_>),
-    {
-        match self.client.poll().await {
-            Ok(Event::Publish(e)) => listener(e.message),
-            Err(_) => error!("Couldn't takVe."),
-            Ok(_) => info!("Other event"),
+    async fn poll(&mut self, to_led_sender: Sender<'_, CriticalSectionRawMutex, ToLedCmd, 3>) {
+        loop {
+            match self.client.poll().await {
+                Ok(Event::Publish(e)) => {
+                    match serde_json::from_slice::<ToLedCmd>(e.message.as_bytes()) {
+                        Ok(cmd) => to_led_sender.try_send(cmd).unwrap(),
+                        Err(e) => error!("Parse to led error {:?}", Debug2Format(&e)),
+                    }
+                }
+                Err(_) => error!("Couldn't takVe."),
+                Ok(_) => info!("Other event"),
+            }
         }
     }
 }
@@ -145,14 +152,13 @@ pub async fn mqtt_task2(
     rx_buffer: &'static mut [u8; 4096],
     tx_buffer: &'static mut [u8; 4096],
     alloc_buff: &'static mut AllocBuffer,
+    to_leed_sender: Sender<'static, CriticalSectionRawMutex, ToLedCmd, 3>,
 ) {
     let mut client = MqttClient::new(alloc_buff);
 
     client.connect(stack, rx_buffer, tx_buffer).await.unwrap();
 
     client.subscrbe_to_el().await.unwrap();
-
-    loop {
-        client.poll(|m| info!("Msg {:?}", m)).await;
-    }
+    info!("Subscribed");
+    client.poll(to_leed_sender).await;
 }
