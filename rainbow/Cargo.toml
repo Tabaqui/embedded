@@ -75,7 +75,7 @@ serde = { version = "1.0", default-features = false, features = [
   "alloc",
   # "defmt",
 ] }
-serde-json-core = { version = "0.7", features = ["defmt"] }
+# serde-json-core = { version = "0.7", features = ["defmt"] }
 heapless = "0.9.4"
 embassy-futures = "0.1.2"
 ws2812-async = "0.4.0"
