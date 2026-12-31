@@ -7,6 +7,7 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+use defmt::Debug2Format;
 use defmt::error;
 use defmt::info;
 use embassy_executor::Spawner;
@@ -21,6 +22,7 @@ use esp_println as _;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use rainbow::led::OtLedStatus;
 use rainbow::led::ToLedCmd;
+use rainbow::led_settigs::storage_task;
 use rust_mqtt::buffer::AllocBuffer;
 use static_cell::StaticCell;
 extern crate alloc;
@@ -64,6 +66,17 @@ async fn main(spawner: Spawner) -> ! {
     // generator parameters: -o esp32c3 -o unstable-hal -o embassy -o alloc -o wifi -o defmt -o esp-backtrace
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+
+    let w_t_r = storage_task(peripherals.FLASH);
+    match w_t_r {
+        Ok(token) => {
+            info!(" WT token. {:?}", token.id());
+            spawner.spawn(token);
+        }
+        Err(e) => {
+            error!("WTE {:?}", Debug2Format(&e));
+        }
+    }
 
     let led_pin = peripherals.GPIO8;
 
